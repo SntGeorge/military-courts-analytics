@@ -3,6 +3,51 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 
+# Единая палитра: один акцентный цвет + приглушённые оттенки вместо радуги.
+ACCENT = "#2f6fdf"
+MUTED = "#9aa5b1"
+INSTANCE_COLORS = {"1-я инстанция": "#2f6fdf", "Апелляция": "#f08c3a", "Кассация": "#9aa5b1"}
+OUTCOME_COLORS = {"Приговор": "#2f6fdf", "Прекращено": "#2bb3a3", "Передано по подсудности": "#9aa5b1"}
+
+
+def style_fig(fig, height=380, legend_title=None):
+    """Общее оформление: читаемые шрифты, пробел как разделитель тысяч, без лишних подписей осей."""
+    fig.update_layout(
+        height=height,
+        margin=dict(l=10, r=10, t=30, b=10),
+        separators=", ",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, title=legend_title),
+        hoverlabel=dict(font_size=13),
+        bargap=0.15,
+    )
+    fig.update_xaxes(title=None)
+    fig.update_yaxes(title=None)
+    return fig
+
+
+def pct_text(v: float) -> str:
+    return "<0,1%" if v < 0.1 else f"{v:.1f}%".replace(".", ",")
+
+
+def style_hbar(fig, height):
+    """Горизонтальные бары с подписями долей: ось X не нужна, место справа под подписи."""
+    style_fig(fig, height=height)
+    fig.update_layout(yaxis={"categoryorder": "total ascending"}, showlegend=False)
+    fig.update_xaxes(showticklabels=False, showgrid=False,
+                     range=[0, max((t.x.max() for t in fig.data if len(t.x)), default=1) * 1.18])
+    fig.update_traces(textposition="outside", cliponaxis=False)
+    return fig
+
+
+def article_label(combo: str) -> str:
+    """«158, 337» → «158 + 337»; одиночная статья → с названием."""
+    parts = split_articles(combo)
+    if not parts:
+        return "Не указано"
+    if len(parts) == 1:
+        return format_article(parts[0])
+    return " + ".join(parts)
+
 st.set_page_config(page_title="Судебная аналитика", page_icon="⚖️", layout="wide")
 
 st.markdown("""
@@ -94,7 +139,18 @@ def load_data() -> pd.DataFrame:
 df = load_data()
 
 st.title("⚖️ Аналитика судебных дел военнослужащих")
-st.caption("Публичная версия: ФИО подсудимых, номера дел и УИД заменены псевдонимами, стороны процесса и ссылки на карточки удалены.")
+st.caption("Открытые карточки дел военных судов РФ по ст. 332–339 и 346 УК РФ. "
+           "Публичная версия: ФИО, номера дел и УИД заменены псевдонимами.")
+with st.expander("ℹ️ О данных и методике"):
+    st.markdown(
+        "- **Источник:** карточки дел на сайтах судов (sudrf.ru), выгрузки по статьям воинских преступлений.\n"
+        "- **Единицы счёта:** *акт* — одна карточка (инстанция или материал); *дело* — акты, склеенные по УИД; "
+        "*подсудимый* — уникальный псевдоним человека.\n"
+        "- **Повторные дела** — разные уголовные дела 1-й инстанции по существу у одного человека, без апелляций и материалов.\n"
+        "- **Ограничения:** около 11% актов без ФИО (скрыто судом), исход указан не во всех карточках, "
+        "реальные и условные сроки источник не различает, последний месяц выгрузки неполный.\n"
+        "- **Обезличивание:** псевдонимы — хэш с одноразовой солью, обратно не восстанавливаются."
+    )
 
 # --- БОКОВАЯ ПАНЕЛЬ ФИЛЬТРОВ ---
 st.sidebar.header("🎛️ Фильтры выборки")
@@ -120,19 +176,20 @@ selected_articles = st.sidebar.multiselect(
     options=all_articles,
     format_func=format_article,
     default=[],
+    placeholder="Все",
 )
 
 stages = sorted(df["Тип_производства"].dropna().unique())
-selected_stages = st.sidebar.multiselect("Тип производства:", options=stages, default=[])
+selected_stages = st.sidebar.multiselect("Тип производства:", options=stages, default=[], placeholder="Все")
 
 instances = sorted(df["Инстанция_рус"].dropna().unique())
-selected_instances = st.sidebar.multiselect("Инстанция:", options=instances, default=[])
+selected_instances = st.sidebar.multiselect("Инстанция:", options=instances, default=[], placeholder="Все")
 
 regions = sorted(df["Регион"].dropna().unique())
-selected_regions = st.sidebar.multiselect("Регион:", options=regions, default=[])
+selected_regions = st.sidebar.multiselect("Регион:", options=regions, default=[], placeholder="Все")
 
 decision_classes = sorted(df["decision_class"].dropna().unique())
-selected_classes = st.sidebar.multiselect("Тип решения:", options=decision_classes, default=[])
+selected_classes = st.sidebar.multiselect("Тип решения:", options=decision_classes, default=[], placeholder="Все")
 
 search_query = st.sidebar.text_input("🔎 Поиск (суд, судья):")
 
@@ -185,15 +242,19 @@ substantive_first = filtered_df[
 ]
 
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Всего карточек (актов)", fmt_int(len(filtered_df)))
-c2.metric("Дел 1-й инст. по существу", fmt_int(substantive_first["dedup_key"].nunique()))
-base_uid_cnt = filtered_df["base_case_id"].nunique() if "base_case_id" in filtered_df.columns else 0
-c3.metric("Уникальных базовых УИД", fmt_int(base_uid_cnt))
-
+c1.metric("Судебных актов", fmt_int(len(filtered_df)),
+          help="Все карточки: каждая инстанция и каждый материал — отдельная строка.")
+base_uid_cnt = filtered_df["base_case_id"].nunique()
+c2.metric("Уникальных дел", fmt_int(base_uid_cnt),
+          help="Акты одного дела во всех инстанциях склеены по УИД.")
+c3.metric("Дел по существу", fmt_int(substantive_first["dedup_key"].nunique()),
+          help="Уголовные дела 1-й инстанции (номер 1-…), без материалов и передач по подсудности.")
+c4.metric("Подсудимых", fmt_int(filtered_df.loc[filtered_df["Обвиняемый"] != "", "Обвиняемый"].nunique()),
+          help="Уникальные люди (по псевдониму), где суд не скрыл ФИО.")
 valid_days = filter_valid_days(filtered_df["days_to_decision"])
 median_val = int(valid_days.median()) if len(valid_days) else 0
-c4.metric("Медианный срок", f"{median_val} дн.")
-c5.metric("Уникальных обвиняемых", fmt_int(filtered_df[filtered_df["Обвиняемый"] != ""]["Обвиняемый"].nunique()))
+c5.metric("Медианный срок", f"{median_val} дн.",
+          help="От поступления дела до решения; аномальные сроки > 2 лет отброшены.")
 
 st.divider()
 
@@ -208,66 +269,164 @@ tab1, tab2, tab3, tab4, tab6 = st.tabs(key="main_tabs", on_change="rerun", tabs=
 # ==================== ВКЛАДКА 1: ОБЩАЯ КАРТИНА ====================
 with tab1:
     if tab1.open:
-        st.subheader("Динамика поступления дел по месяцам")
-        ts_df = filtered_df.dropna(subset=["Дата поступления"]).copy()
-        if not ts_df.empty:
-            ts_df["Месяц"] = ts_df["Дата поступления"].dt.to_period("M").astype(str)
-            monthly = (
-                ts_df.groupby(["Месяц", "Инстанция_рус"], observed=True)
-                .size().reset_index(name="Количество")
-            )
-            fig_time = px.bar(
-                monthly, x="Месяц", y="Количество", color="Инстанция_рус",
-                barmode="stack", template="plotly_white",
-                color_discrete_sequence=px.colors.qualitative.Set2,
-                labels={"Инстанция_рус": "Инстанция"},
-            )
-            st.plotly_chart(fig_time, width="stretch")
+        dated = filtered_df.dropna(subset=["Дата поступления"])
+        last_date = dated["Дата поступления"].max() if not dated.empty else None
+        # Последний месяц выгрузки неполный — помечаем его, чтобы «провал» не читался как спад.
+        partial_month = last_date.to_period("M") if last_date is not None and last_date.day < 28 else None
 
+        # ---------- Главное: выводы, которые пересчитываются под фильтры
+        first_sub = filtered_df[
+            (filtered_df["Инстанция"] == "FIRST") &
+            (filtered_df["Тип_производства"] == "1-я инстанция (по существу)")
+        ]
+        yearly = dated.groupby(dated["Дата поступления"].dt.year).size()
+        bullets = []
+        before = yearly[(yearly.index >= 2019) & (yearly.index <= 2021)]
+        full_years = [y for y in yearly.index if last_date is None or y < last_date.year]
+        if len(before) and full_years and before.mean() > 0:
+            last_full = max(full_years)
+            ratio = yearly[last_full] / before.mean()
+            bullets.append(
+                f"**Рост потока:** в {last_full} г. поступило {fmt_int(yearly[last_full])} актов — "
+                f"в **{f"{ratio:.1f}".replace(".", ",")} раза** больше, чем в среднем за 2019–2021 ({fmt_int(before.mean())} в год)."
+            )
+        arts_series = filtered_df["clean_articles"].astype(str)
+        if len(arts_series):
+            top_art = arts_series.str.split(r",\s*").explode().replace("", pd.NA).dropna().value_counts()
+            if len(top_art):
+                share = arts_series.str.contains(
+                    rf"(?:^|,\s*){re.escape(top_art.index[0])}(?:,|$)", regex=True
+                ).mean() * 100
+                bullets.append(
+                    f"**Главная статья:** {format_article(top_art.index[0])} — встречается в **{share:.0f}%** актов."
+                )
+        known = first_sub[first_sub["decision_class"].isin(["Приговор", "Прекращено"])]
+        if len(known) > 50:
+            by_y = known.groupby(known["Дата поступления"].dt.year)["decision_class"].apply(
+                lambda x: (x == "Прекращено").mean() * 100
+            )
+            by_y = by_y[by_y.index.notna()]
+            if len(by_y) >= 2:
+                bullets.append(
+                    f"**Доля прекращённых дел** в 1-й инстанции: {by_y.iloc[0]:.0f}% в {int(by_y.index[0])} г. → "
+                    f"**{by_y.iloc[-1]:.0f}%** в {int(by_y.index[-1])} г."
+                )
+        if bullets:
+            with st.container(border=True):
+                st.markdown("#### 💡 Главное")
+                st.markdown("\n\n".join("• " + b for b in bullets))
+
+        # ---------- Динамика
+        st.subheader("Динамика поступления дел по месяцам")
+        if not dated.empty:
+            monthly = (
+                dated.groupby([dated["Дата поступления"].dt.to_period("M"), "Инстанция_рус"], observed=True)
+                .size().reset_index(name="Актов")
+            )
+            monthly["Месяц"] = monthly["Дата поступления"].dt.to_timestamp()
+            fig_time = px.bar(
+                monthly, x="Месяц", y="Актов", color="Инстанция_рус",
+                color_discrete_map=INSTANCE_COLORS,
+                category_orders={"Инстанция_рус": list(INSTANCE_COLORS)},
+            )
+            style_fig(fig_time, height=400)
+            fig_time.update_traces(hovertemplate="%{x|%b %Y}: %{y:,} актов<extra>%{fullData.name}</extra>")
+            marker = pd.Timestamp("2022-09-01")
+            if monthly["Месяц"].min() < marker < monthly["Месяц"].max():
+                fig_time.add_vline(x=marker, line_dash="dot", line_color=MUTED)
+                fig_time.add_annotation(
+                    x=marker, y=1, yref="paper", xanchor="right", showarrow=False,
+                    text="сен 2022: мобилизация и поправки в УК ", font=dict(size=11, color=MUTED),
+                )
+            if partial_month is not None:
+                pm_ts = partial_month.to_timestamp()
+                fig_time.add_annotation(
+                    x=pm_ts, y=monthly.loc[monthly["Месяц"] == pm_ts, "Актов"].sum(),
+                    yanchor="bottom", showarrow=False, yshift=4,
+                    text="неполный<br>месяц", font=dict(size=10, color=MUTED),
+                )
+            st.plotly_chart(fig_time, width="stretch")
+            st.caption("Судебные акты, поступившие за месяц, по инстанциям. Рост начинается "
+                       "с лагом в несколько месяцев после сентября 2022 — время на проверку и следствие.")
+
+        # ---------- Исходы и сроки
+        col_o, col_d = st.columns(2)
+        with col_o:
+            st.subheader("Исходы дел 1-й инстанции")
+            outcomes = first_sub[first_sub["decision_class"].isin(list(OUTCOME_COLORS))].dropna(subset=["Дата поступления"])
+            if not outcomes.empty:
+                oy = (outcomes.groupby([outcomes["Дата поступления"].dt.year, "decision_class"], observed=True)
+                      .size().reset_index(name="Дел"))
+                oy.columns = ["Год", "Исход", "Дел"]
+                oy["Доля"] = oy["Дел"] / oy.groupby("Год")["Дел"].transform("sum") * 100
+                fig_out = px.bar(
+                    oy, x="Год", y="Доля", color="Исход", color_discrete_map=OUTCOME_COLORS,
+                    category_orders={"Исход": list(OUTCOME_COLORS)}, custom_data=["Дел"],
+                )
+                style_fig(fig_out, height=360)
+                fig_out.update_yaxes(ticksuffix="%", range=[0, 100])
+                fig_out.update_xaxes(dtick=1)
+                fig_out.update_traces(hovertemplate="%{x}: %{y:.1f}% (%{customdata[0]:,} дел)<extra>%{fullData.name}</extra>")
+                st.plotly_chart(fig_out, width="stretch")
+                st.caption("Только дела с известным итогом. Источник не различает реальные и условные сроки.")
+        with col_d:
+            st.subheader("Медианный срок рассмотрения")
+            dur = dated[dated["days_to_decision"].between(0, 730)]
+            if not dur.empty:
+                dy = (dur.groupby([dur["Дата поступления"].dt.year, "Инстанция_рус"], observed=True)["days_to_decision"]
+                      .median().reset_index())
+                dy.columns = ["Год", "Инстанция", "Дней"]
+                fig_dur = px.line(
+                    dy, x="Год", y="Дней", color="Инстанция", markers=True,
+                    color_discrete_map=INSTANCE_COLORS, category_orders={"Инстанция": list(INSTANCE_COLORS)},
+                )
+                style_fig(fig_dur, height=360)
+                fig_dur.update_xaxes(dtick=1)
+                fig_dur.update_yaxes(ticksuffix=" дн.", rangemode="tozero")
+                fig_dur.update_traces(hovertemplate="%{x}: %{y:.0f} дн.<extra>%{fullData.name}</extra>")
+                st.plotly_chart(fig_dur, width="stretch")
+                st.caption("Медиана дней от поступления до решения по году поступления. "
+                           "Последний год занижен: долгие дела ещё не завершены.")
+
+        # ---------- Структура
         col_a, col_b = st.columns(2)
         with col_a:
-            st.subheader("Топ-15 регионов по числу актов")
-            top_reg = vc_nonzero(filtered_df["Регион"]).head(15).reset_index()
-            top_reg.columns = ["Регион", "Количество"]
-            fig_reg = px.bar(
-                top_reg, x="Количество", y="Регион", orientation="h",
-                template="plotly_white", color_discrete_sequence=px.colors.sequential.Teal_r,
-            )
-            fig_reg.update_layout(yaxis={"categoryorder": "total ascending"})
+            st.subheader("Регионы")
+            top_reg = vc_nonzero(filtered_df["Регион"]).head(12).reset_index()
+            top_reg.columns = ["Регион", "Актов"]
+            top_reg["Доля"] = top_reg["Актов"] / max(len(filtered_df), 1) * 100
+            fig_reg = px.bar(top_reg, x="Актов", y="Регион", orientation="h",
+                             text=top_reg["Доля"].map(pct_text),
+                             color_discrete_sequence=[ACCENT])
+            style_hbar(fig_reg, height=420)
+            fig_reg.update_traces(hovertemplate="%{y}: %{x:,} актов<extra></extra>")
             st.plotly_chart(fig_reg, width="stretch")
-
+            st.caption("Топ-12 регионов по числу актов, подпись — доля от выборки. "
+                       "Это регион суда, а не место службы; без нормировки на численность.")
         with col_b:
-            st.subheader("Структура производств (по номерам дел)")
-            stage_counts = vc_nonzero(filtered_df["Тип_производства"]).reset_index()
-            stage_counts.columns = ["Тип", "Количество"]
-            fig_st = px.pie(
-                stage_counts, values="Количество", names="Тип", hole=0.45,
-                template="plotly_white", color_discrete_sequence=px.colors.qualitative.Pastel,
-            )
-            st.plotly_chart(fig_st, width="stretch")
-
-        col_c, col_d = st.columns(2)
-        with col_c:
-            st.subheader("Топ-15 комбинаций статей в делах")
-            comb = filtered_df["clean_articles"].astype(str).replace("", "Не указано").value_counts().head(15).reset_index()
-            comb.columns = ["Статьи", "Количество"]
-            fig_comb = px.bar(
-                comb, x="Количество", y="Статьи", orientation="h",
-                template="plotly_white", color_discrete_sequence=px.colors.sequential.Blues_r,
-            )
-            fig_comb.update_layout(yaxis={"categoryorder": "total ascending"})
+            st.subheader("Статьи и их сочетания")
+            comb = filtered_df["clean_articles"].astype(str).value_counts().head(12).reset_index()
+            comb.columns = ["Статьи", "Актов"]
+            comb["Метка"] = comb["Статьи"].map(article_label)
+            comb["Доля"] = comb["Актов"] / max(len(filtered_df), 1) * 100
+            fig_comb = px.bar(comb, x="Актов", y="Метка", orientation="h",
+                              text=comb["Доля"].map(pct_text),
+                              color_discrete_sequence=[ACCENT])
+            style_hbar(fig_comb, height=420)
+            fig_comb.update_traces(hovertemplate="%{y}: %{x:,} актов<extra></extra>")
             st.plotly_chart(fig_comb, width="stretch")
+            st.caption("Топ-12 сочетаний статей в одном акте, подпись — доля от выборки.")
 
-        with col_d:
-            st.subheader("Длительность рассмотрения дел (дней)")
-            days_plot_df = filtered_df[filtered_df["days_to_decision"].between(0, 365, inclusive="both")]
-            if not days_plot_df.empty:
-                fig_days = px.histogram(
-                    days_plot_df, x="days_to_decision", nbins=45, color="Инстанция_рус",
-                    template="plotly_white", color_discrete_sequence=px.colors.qualitative.Set2,
-                    labels={"days_to_decision": "Дней от поступления до решения", "Инстанция_рус": "Инстанция"},
-                )
-                st.plotly_chart(fig_days, width="stretch")
+        st.subheader("Из чего состоят акты")
+        stage_counts = vc_nonzero(filtered_df["Тип_производства"]).reset_index()
+        stage_counts.columns = ["Тип", "Актов"]
+        stage_counts["Доля"] = stage_counts["Актов"] / max(stage_counts["Актов"].sum(), 1) * 100
+        fig_st = px.bar(stage_counts, x="Актов", y="Тип", orientation="h",
+                        text=stage_counts["Доля"].map(pct_text),
+                        color_discrete_sequence=[MUTED])
+        style_hbar(fig_st, height=260)
+        fig_st.update_traces(hovertemplate="%{y}: %{x:,} актов<extra></extra>")
+        st.plotly_chart(fig_st, width="stretch")
 
 
 # ==================== ВКЛАДКА 2: ПОДСУДИМЫЕ ====================
@@ -320,10 +479,14 @@ with tab2:
         repeat_pct = (repeat_count / unique_people * 100) if unique_people else 0
 
         pm1, pm2, pm3, pm4 = st.columns(4)
-        pm1.metric("Уникальных подсудимых", fmt_int(unique_people))
-        pm2.metric("Повторных (2+ дела)", f"{fmt_int(repeat_count)} ({repeat_pct:.1f}%)")
-        pm3.metric("Индекс анонимности (скрыто ФИО)", f"{hidden_pct:.1f}%")
-        pm4.metric("Чистых дел 1-й инст. с ФИО", fmt_int(len(clean_first)))
+        pm1.metric("Подсудимых", fmt_int(unique_people), help="Уникальные псевдонимы, где ФИО не скрыто.")
+        pm2.metric("С повторными делами", fmt_int(repeat_count),
+                   delta=f"{repeat_pct:.1f}% от всех".replace(".", ","), delta_color="off",
+                   help="Два и более отдельных уголовных дела 1-й инстанции по существу.")
+        pm3.metric("ФИО скрыто", f"{hidden_pct:.1f}%".replace(".", ","),
+                   help="Доля актов, где суд не указал ФИО подсудимого.")
+        pm4.metric("Дел по существу с ФИО", fmt_int(len(clean_first)),
+                   help="База для подсчёта повторных дел.")
 
         if transitions:
             vc_tr = pd.Series(transitions).value_counts()
@@ -364,7 +527,7 @@ with tab2:
         st.markdown("#### 📈 Динамика появления уникальных подсудимых и скрытых дел по месяцам")
         ts_people = filtered_df.dropna(subset=["Дата поступления"]).copy()
         if not ts_people.empty:
-            ts_people["Месяц"] = ts_people["Дата поступления"].dt.to_period("M").astype(str)
+            ts_people["Месяц"] = ts_people["Дата поступления"].dt.to_period("M").dt.to_timestamp()
             open_m = (
                 ts_people[ts_people["Обвиняемый"] != ""]
                 .groupby("Месяц")["Обвиняемый"].nunique()
@@ -380,19 +543,21 @@ with tab2:
             combined_m = pd.concat([open_m, hid_m], ignore_index=True)
             fig_growth = px.bar(
                 combined_m, x="Месяц", y="Количество", color="Категория",
-                barmode="stack", template="plotly_white",
+                barmode="stack",
                 color_discrete_map={
-                    "Уникальные подсудимые (ФИО открыто)": "#2b8a3e",
-                    "Дела со скрытым ФИО": "#adb5bd",
+                    "Уникальные подсудимые (ФИО открыто)": ACCENT,
+                    "Дела со скрытым ФИО": MUTED,
                 },
             )
+            style_fig(fig_growth, height=380)
+            fig_growth.update_traces(hovertemplate="%{x|%b %Y}: %{y:,}<extra>%{fullData.name}</extra>")
             st.plotly_chart(fig_growth, width="stretch")
 
         pc1, pc2 = st.columns(2)
         with pc1:
             st.markdown("#### Топ-10 статей по числу уникальных подсудимых")
             art_people = (
-                acc_all.assign(st=acc_all["clean_articles"].str.split(","))
+                acc_all.assign(st=acc_all["clean_articles"].astype(str).str.split(","))
                 .explode("st")
                 .assign(st=lambda d: d["st"].astype(str).str.strip())
             )
@@ -405,9 +570,11 @@ with tab2:
                 top_art_p["Статья"] = top_art_p["st"].map(format_article)
                 fig_ap = px.bar(
                     top_art_p, x="Подсудимых", y="Статья", orientation="h",
-                    template="plotly_white", color_discrete_sequence=px.colors.sequential.Teal_r,
+                    color_discrete_sequence=[ACCENT],
                 )
+                style_fig(fig_ap, height=380)
                 fig_ap.update_layout(yaxis={"categoryorder": "total ascending"})
+                fig_ap.update_traces(hovertemplate="%{y}: %{x:,} чел.<extra></extra>")
                 st.plotly_chart(fig_ap, width="stretch")
 
         with pc2:
@@ -418,9 +585,11 @@ with tab2:
             )
             fig_rp = px.bar(
                 top_reg_p, x="Подсудимых", y="Регион", orientation="h",
-                template="plotly_white", color_discrete_sequence=px.colors.sequential.Blues_r,
+                color_discrete_sequence=[ACCENT],
             )
+            style_fig(fig_rp, height=380)
             fig_rp.update_layout(yaxis={"categoryorder": "total ascending"})
+            fig_rp.update_traces(hovertemplate="%{y}: %{x:,} чел.<extra></extra>")
             st.plotly_chart(fig_rp, width="stretch")
 
         if transitions:
@@ -430,20 +599,24 @@ with tab2:
             with ec1:
                 trans_df = pd.Series(transitions).value_counts().head(12).reset_index()
                 trans_df.columns = ["Переход_статей", "Случаев"]
+                trans_df["Переход_статей"] = trans_df["Переход_статей"].str.replace(", ", " + ")
                 fig_tr = px.bar(
                     trans_df, x="Случаев", y="Переход_статей", orientation="h",
-                    template="plotly_white", color_discrete_sequence=["#d9480f"],
+                    color_discrete_sequence=["#f08c3a"],
                 )
+                style_fig(fig_tr, height=400)
                 fig_tr.update_layout(yaxis={"categoryorder": "total ascending"})
+                fig_tr.update_traces(hovertemplate="%{y}: %{x:,} случаев<extra></extra>")
                 st.plotly_chart(fig_tr, width="stretch")
             with ec2:
                 if gaps_days:
-                    fig_gap = px.histogram(
-                        pd.DataFrame({"Дней_между_делами": gaps_days}),
-                        x="Дней_между_делами", nbins=30,
-                        title="Интервал между первым и повторным делом (дней)",
-                        template="plotly_white", color_discrete_sequence=["#e67700"],
-                    )
+                    gaps_m = pd.DataFrame({"Месяцев": pd.Series(gaps_days) / 30.4})
+                    fig_gap = px.histogram(gaps_m, x="Месяцев", nbins=30, color_discrete_sequence=["#f08c3a"])
+                    style_fig(fig_gap, height=400)
+                    fig_gap.update_xaxes(title="Месяцев до следующего дела", ticksuffix=" мес.")
+                    fig_gap.update_traces(hovertemplate="%{x:.0f} мес.: %{y:,} случаев<extra></extra>")
+                    fig_gap.add_vline(x=pd.Series(gaps_days).median() / 30.4, line_dash="dot", line_color=MUTED,
+                                      annotation_text="медиана", annotation_font_color=MUTED)
                     st.plotly_chart(fig_gap, width="stretch")
 
         st.markdown("---")
@@ -489,27 +662,61 @@ with tab2:
 # ==================== ВКЛАДКА 3: АНАЛИТИКА ПО СУДАМ ====================
 with tab3:
     if tab3.open:
-        st.subheader("Детальный разбор конкретного суда")
         court_counts = vc_nonzero(filtered_df["Суд"])
         if court_counts.empty:
             st.warning("Нет данных под выбранные фильтры.")
         else:
-            court_options = [f"{name} ({cnt} актов)" for name, cnt in court_counts.items()]
-            court_map = {f"{name} ({cnt} актов)": name for name, cnt in court_counts.items()}
-            selected_court_label = st.selectbox("Выберите суд для анализа:", options=court_options)
-            selected_court = court_map[selected_court_label]
+            st.subheader("Сравнение судов")
+            courts = (
+                filtered_df.groupby("Суд", observed=True)
+                .agg(
+                    Актов=("УИД", "count"),
+                    Первая_инст=("Инстанция", lambda x: (x == "FIRST").mean() * 100),
+                    Медиана_дней=("days_to_decision", lambda x: filter_valid_days(x).median()),
+                    Судей=("Судья", "nunique"),
+                )
+                .reset_index()
+                .sort_values("Актов", ascending=False)
+            )
+            st.dataframe(
+                courts, hide_index=True, width="stretch", height=320,
+                column_config={
+                    "Суд": st.column_config.TextColumn("Суд", width="large"),
+                    "Актов": st.column_config.ProgressColumn(
+                        "Актов", format="%d", min_value=0, max_value=int(courts["Актов"].max())),
+                    "Первая_инст": st.column_config.NumberColumn(
+                        "1-я инстанция", format="%.0f%%", help="Доля актов 1-й инстанции: остальное — апелляция и кассация."),
+                    "Медиана_дней": st.column_config.NumberColumn("Медианный срок", format="%.0f дн."),
+                    "Судей": st.column_config.NumberColumn("Судей"),
+                },
+            )
+            st.caption("Окружные и флотские суды — в основном апелляция, гарнизонные — 1-я инстанция. "
+                       "Сравнивайте сроки внутри одного типа суда.")
+
+            st.divider()
+            st.subheader("Разбор конкретного суда")
+            court_options = [f"{name} ({cnt:,} актов)".replace(",", " ") for name, cnt in court_counts.items()]
+            court_map = dict(zip(court_options, court_counts.index))
+            selected_court = court_map[st.selectbox("Суд:", options=court_options)]
             court_df = filtered_df[filtered_df["Суд"] == selected_court]
 
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Всего актов в суде", fmt_int(len(court_df)))
-            m2.metric("Судей (по делам)", fmt_int(court_df["Судья"].dropna().nunique()))
+            m1.metric("Актов", fmt_int(len(court_df)))
+            m2.metric("Судей", fmt_int(court_df["Судья"].dropna().nunique()))
             c_days = filter_valid_days(court_df["days_to_decision"])
             m3.metric("Медианный срок", f"{int(c_days.median())} дн." if len(c_days) else "—")
-            verdicts = int(court_df["is_verdict"].sum())
-            pct = (verdicts / len(court_df) * 100) if len(court_df) else 0
-            m4.metric("Вынесено приговоров", f"{verdicts} ({pct:.0f}%)")
+            first_known = court_df[
+                (court_df["Тип_производства"] == "1-я инстанция (по существу)") &
+                court_df["decision_class"].isin(["Приговор", "Прекращено"])
+            ]
+            if len(first_known) >= 20:
+                m4.metric("Приговоров в 1-й инст.", f"{(first_known['decision_class'] == 'Приговор').mean() * 100:.0f}%",
+                          delta=f"из {fmt_int(len(first_known))} дел", delta_color="off",
+                          help="Среди дел 1-й инстанции по существу с известным итогом (приговор или прекращение).")
+            else:
+                m4.metric("Приговоров в 1-й инст.", "—", help="Меньше 20 дел 1-й инстанции с известным итогом — "
+                          "процент был бы неустойчивым. Вероятно, это апелляционный суд.")
 
-            st.markdown("---")
             sc1, sc2 = st.columns(2)
             with sc1:
                 st.markdown("#### Нагрузка и скорость по судьям")
@@ -518,24 +725,31 @@ with tab3:
                     .groupby("Судья", observed=True)
                     .agg(
                         Актов=("УИД", "count"),
-                        Приговоров=("is_verdict", "sum"),
                         Медиана_дней=("days_to_decision", lambda x: filter_valid_days(x).median()),
                     )
                     .reset_index()
                     .sort_values("Актов", ascending=False)
                 )
-                judges_stats["Медиана_дней"] = judges_stats["Медиана_дней"].round(0)
-                st.dataframe(judges_stats, width="stretch", hide_index=True)
+                st.dataframe(
+                    judges_stats, hide_index=True, width="stretch", height=380,
+                    column_config={
+                        "Судья": st.column_config.TextColumn("Судья", width="medium"),
+                        "Актов": st.column_config.ProgressColumn(
+                            "Актов", format="%d", min_value=0,
+                            max_value=int(judges_stats["Актов"].max()) if len(judges_stats) else 1),
+                        "Медиана_дней": st.column_config.NumberColumn("Медиана", format="%.0f дн."),
+                    },
+                )
 
             with sc2:
                 st.markdown("#### Статьи в этом суде")
-                c_art = court_df["clean_articles"].astype(str).replace("", "Не указано").value_counts().head(10).reset_index()
-                c_art.columns = ["Статьи", "Количество"]
-                fig_c_art = px.bar(
-                    c_art, x="Количество", y="Статьи", orientation="h",
-                    template="plotly_white", color_discrete_sequence=["#2b8a3e"],
-                )
+                c_art = court_df["clean_articles"].astype(str).value_counts().head(10).reset_index()
+                c_art.columns = ["Статьи", "Актов"]
+                c_art["Метка"] = c_art["Статьи"].map(article_label)
+                fig_c_art = px.bar(c_art, x="Актов", y="Метка", orientation="h", color_discrete_sequence=[ACCENT])
+                style_fig(fig_c_art, height=380)
                 fig_c_art.update_layout(yaxis={"categoryorder": "total ascending"})
+                fig_c_art.update_traces(hovertemplate="%{y}: %{x:,} актов<extra></extra>")
                 st.plotly_chart(fig_c_art, width="stretch")
 
 

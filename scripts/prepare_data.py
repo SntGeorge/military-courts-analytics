@@ -24,7 +24,7 @@ def classify_decision(text) -> str:
     if "ПРИГОВОР" in t and "УСЛОВН" in t:
         return "Приговор (условно)"
     if "ПРИГОВОР" in t:
-        return "Приговор (реально)"
+        return "Приговор"
     return "Другое"
 
 
